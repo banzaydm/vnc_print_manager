@@ -202,7 +202,16 @@
             transform: translateY(-1px);
             box-shadow: var(--shadow);
         }
-        
+
+        /* Зелёная кнопка «Добавить» в результатах сканирования */
+        .btn-success {
+            background: var(--success);
+        }
+
+        .btn-success:hover {
+            background: #0d9668;
+        }
+
         .btn-icon {
             width: 36px;
             height: 36px;
@@ -3504,7 +3513,37 @@
             `).join('');
         }
 
+        // IP-адреса из доп. адресов сервера (multit-IP): /api/servers отдаёт
+        // alts массивом [{ip, port}], строка "ip:port,ip:port" — на случай
+        // сырого значения из другого источника.
+        function serverAltIps(alts) {
+            if (!alts) return [];
+            if (Array.isArray(alts)) {
+                return alts
+                    .map(a => (a && (a.ip || a.host)) || (typeof a === 'string' ? a.split(':')[0] : ''))
+                    .map(s => String(s).trim())
+                    .filter(Boolean);
+            }
+            if (typeof alts === 'string') {
+                return alts.split(',').map(e => e.trim().split(':')[0].trim()).filter(Boolean);
+            }
+            return [];
+        }
+
+        // Есть ли в базе устройство с этим IP: основной адрес того же типа либо
+        // (для серверов) дополнительный адрес из alts — иначе скан показывал
+        // «Добавить» для IP, уже привязанного ко серверу как 2-й/3-й.
+        function isDeviceIpAdded(type, ip) {
+            return (devices || []).some(d => {
+                if (d.type !== type) return false;
+                if (d.ip === ip) return true;
+                if (type === 'server') return serverAltIps(d.alts).indexOf(ip) !== -1;
+                return false;
+            });
+        }
+
         function renderUnrecognizedDevice(u) {
+            const exists = isDeviceIpAdded('server', u.ip);
             const ports = u.ports || [];
             const info = [ports.length ? 'Открытые порты: ' + ports.join(', ') : 'Открытых TCP-портов нет'];
             if (u.mac) info.push(u.mac);
@@ -3521,15 +3560,21 @@
                         <div style="font-weight: 600; margin-bottom: 1px; font-size: 13px;">${titleHtml}</div>
                         <div style="font-size: 11px; color: var(--text-secondary);">${escapeHtml(info.join(' • '))}</div>
                     </div>
-                    <button class="btn" onclick="openAddDeviceModalFromScan('server', {ip: '${u.ip}', port: 5900, name: ${JSON.stringify(u.name || ('VNC ' + u.ip)).replace(/"/g, '&quot;')}})" style="padding: 7px 16px; font-size: 12px; white-space: nowrap;">
-                        <i class="fas fa-plus"></i> Добавить
-                    </button>
+                    ${exists ? `
+                        <button class="btn" disabled style="padding: 7px 16px; font-size: 12px; white-space: nowrap;">
+                            <i class="fas fa-check"></i> Добавлено
+                        </button>
+                    ` : `
+                        <button class="btn btn-success" onclick="openAddDeviceModalFromScan('server', {ip: '${u.ip}', port: 5900, name: ${JSON.stringify(u.name || ('VNC ' + u.ip)).replace(/"/g, '&quot;')}})" style="padding: 7px 16px; font-size: 12px; white-space: nowrap;">
+                            <i class="fas fa-plus"></i> Добавить
+                        </button>
+                    `}
                 </div>
             `;
         }
 
         function renderScanDevice(device) {
-            const exists = devices.some(d => d.ip === device.ip && d.type === device.type);
+            const exists = isDeviceIpAdded(device.type, device.ip);
             const statusClass = device.status === 'online' ? 'status-online' : 'status-offline';
             const statusText = device.status === 'online' ? 'Онлайн' : 'Офлайн';
 
@@ -3583,7 +3628,7 @@
                             ${statusText}
                         </span>
                         ${!exists ? `
-                            <button class="btn" onclick="openAddDeviceModalFromScan('${device.type}', ${JSON.stringify(device).replace(/"/g, '&quot;')})" style="padding: 7px 16px; font-size: 12px; white-space: nowrap;">
+                            <button class="btn btn-success" onclick="openAddDeviceModalFromScan('${device.type}', ${JSON.stringify(device).replace(/"/g, '&quot;')})" style="padding: 7px 16px; font-size: 12px; white-space: nowrap;">
                                 <i class="fas fa-plus"></i> Добавить
                             </button>
                         ` : `
@@ -3704,7 +3749,9 @@
         }
 
         async function addAllScannedDevices() {
-            const pending = scanResults.filter(d => !(devices || []).some(x => x.ip === d.ip && x.type === d.type));
+            // Как и в отрисовке: учитываем и доп. адреса серверов (alts),
+            // иначе «Добавить всё» дублировало IP, уже привязанный ко серверу.
+            const pending = scanResults.filter(d => !isDeviceIpAdded(d.type, d.ip));
             if (!pending.length) {
                 showNotification('Все найденные устройства уже добавлены', 'success');
                 return;
