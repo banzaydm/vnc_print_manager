@@ -470,9 +470,6 @@ def novnc_page(server_id):
     const clipReceive = document.getElementById('clipReceive');
     const clipReceiveText = document.getElementById('clipReceiveText');
     let clipToastTimer = null;
-    // Идёт проброс синтетического Ctrl+V на canvas — наш window-обработчик
-    // keydown в этот момент не должен перехватывать эти события.
-    let clipForwarding = false;
 
     // Кодировка legacy-буфера. По умолчанию CP1251: TightVNC на русской Windows
     // передаёт клиенту буфер в системной ANSI-кодировке. После первого приёма
@@ -608,6 +605,7 @@ def novnc_page(server_id):
     function sendToRemote(text) {{
       if (!rfb) {{ showClipToast('Нет подключения к удалённой машине'); return; }}
       if (!text) {{ showClipToast('В буфере нет текста'); return; }}
+      if (rfb.viewOnly) {{ showClipToast('Соединение "только просмотр" — буфер отправить нельзя'); return; }}
       let sent = false;
       try {{
         // Extended clipboard (UTF-8) noVNC обрабатывает сам.
@@ -637,48 +635,33 @@ def novnc_page(server_id):
       // Ctrl+V, чтобы текст встал в активное поле сразу, тем же действием.
       // После этого работают любые способы вставки на самой удалённой машине:
       // её Ctrl+V, её контекстное меню → «Вставить» и т.д.
-      setTimeout(forwardCtrlVToRemote, 150);
+      // Задержка перед пробросом адаптивная: на серверах с extended
+      // clipboard сам текст уходит не сразу (сначала Notify, затем
+      // сервер запрашивает данные Request и мы отвечаем Provide), поэтому
+      // чем длиннее текст, тем дольше пауза до проброса Ctrl+V — иначе
+      // вставится старый буфер.
+      const pasteDelay = Math.min(600, 150 + Math.ceil(text.length / 2048) * 80);
+      setTimeout(forwardCtrlVToRemote, pasteDelay);
     }}
 
-    // Проброс Ctrl+V на удалённую машину синтетическими событиями на canvas:
-    // noVNC не проверяет isTrusted и маппит клавиши по event.code / event.key.
-    // Порядок важен: noVNC на Windows при ControlLeft ждёт 100 мс (AltGr),
-    // поэтому V уходит следом сразу — обработатель сам дожмёт Ctrl и отправит
-    // его раньше V.
+    // Проброс Ctrl+V на удалённую машину через официальный API noVNC
+    // (rfb.sendKey — тот же механизм, что у sendCtrlAltDel). Кадры KeyEvent
+    // уходят напрямую в сокет, мимо DOM-обработчика клавиатуры noVNC:
+    // AltGr-вооружение Ctrl на Windows не участвует, порядок кадров строго
+    // наш, зависимость от версии noVNC и платформы клиента отсутствует.
+    // Пауза 40 мс между Ctrl вниз и V вниз нужна, чтобы сервер
+    // (x11vnc/XTEST) увидел Ctrl как отдельное нажатие до V.
     function forwardCtrlVToRemote() {{
       if (!rfb) return;
-      const cv = screen.querySelector('canvas');
-      if (!cv) return;
-      // Синтетические события всплывают до window, где наш же capture-
-      // обработчик их перехватывает и глушит (stopPropagation) — noVNC не
-      // увидел бы V. Поднимаем флаг: обработчик в этот момент не трогает
-      // события (диспатч синхронный, флаг снимается сразу после).
-      const fwd = (type, code, key, ctrl) => {{
-        clipForwarding = true;
-        try {{
-          cv.dispatchEvent(new KeyboardEvent(type, {{
-            bubbles: true, cancelable: true, key: key, code: code, ctrlKey: ctrl
-          }}));
-        }} finally {{
-          clipForwarding = false;
-        }}
-      }};
-      fwd('keydown', 'ControlLeft', 'Control', true);
-      // noVNC при ControlLeft на Windows вооружает AltGr и ДЕРЖИТ Ctrl до
-      // события V либо таймаута 100 мс (_handleAltGrTimeout). Если V прийти
-      // раньше 100 мс, обработчик отправит Ctrl↓ и V↓ в одном тике — x11vnc
-      // впрыснет их в XTEST мгновенно и приложение не увидит Ctrl+V (паст
-      // не срабатывает, проверено). Ждём > 100 мс, чтобы Ctrl↓ ушёл через
-      // AltGr-таймаут, и только потом шлём V с паузами между нажатиями.
-      setTimeout(() => fwd('keydown', 'KeyV', 'v', true), 150);
-      setTimeout(() => fwd('keyup', 'KeyV', 'v', false), 190);
-      setTimeout(() => fwd('keyup', 'ControlLeft', 'Control', false), 230);
+      rfb.sendKey(0xffe3, 'ControlLeft', true);              // XK_Control_L
+      setTimeout(() => rfb.sendKey(0x76, 'KeyV', true), 40);  // XK_v
+      setTimeout(() => rfb.sendKey(0x76, 'KeyV', false), 80);
+      setTimeout(() => rfb.sendKey(0xffe3, 'ControlLeft', false), 120);
     }}
 
     // Отправка локального буфера на удалённую машину по Ctrl+V.
     // Перехват в фазе capture, чтобы срабатывать раньше обработчиков noVNC.
     window.addEventListener('keydown', (e) => {{
-      if (clipForwarding) return; // наши синтетические события — пропускаем в noVNC
       const ae = document.activeElement;
       if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) {{
         // Фокус в «чужом» поле — не трогаем. Но если это наш бокс, который уже
