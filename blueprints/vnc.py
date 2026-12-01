@@ -393,7 +393,12 @@ def novnc_page(server_id):
 
         const scheme = (location.protocol === 'https:') ? 'wss' : 'ws';
         const host = location.hostname;
-        const wsUrl = novncWsPath
+        // HTTPS: same-origin путь /websockify (NPM → location → websockify:6080),
+        // иначе браузер запретит смешанный ws://-трафик. HTTP: только прямой
+        // порт — Flask WS не проксирует, путь novncWsPath на нешифрованном
+        // входе применять нельзя (сломало бы прямой доступ).
+        const useWsPath = novncWsPath && location.protocol === 'https:';
+        const wsUrl = useWsPath
           ? `${{scheme}}://${{host}}${{novncWsPath}}?token=${{encodeURIComponent(data.token)}}`
           : `${{scheme}}://${{host}}:${{data.proxy_port}}/?token=${{encodeURIComponent(data.token)}}`;
 
@@ -411,8 +416,12 @@ def novnc_page(server_id):
         // а в браузере делаем корректное (proportional) масштабирование.
         rfb.resizeSession = false;
 
-        rfb.addEventListener('connect', () => setStatus('Подключено', 'ok'));
+        rfb.addEventListener('connect', () => {{
+          setStatus('Подключено', 'ok');
+          startClipboardPoll();
+        }});
         rfb.addEventListener('disconnect', (e) => {{
+          stopClipboardPoll();
           const detail = e?.detail;
           const clean = detail?.clean;
           const reason = detail?.reason || '';
@@ -572,12 +581,22 @@ def novnc_page(server_id):
     }}, true);
 
     function writeToLocalClipboard(text) {{
+      // База автосинка: принятый с удалённой машины текст не отправляем
+      // обратно как «изменение локального буфера».
+      clipPollLast = text;
       if (navigator.clipboard && navigator.clipboard.writeText) {{
         navigator.clipboard.writeText(text)
           .then(() => showClipToast('Скопировано с удалённой машины'))
-          .catch(() => copyViaExecCommand(text));
+          .catch(() => {{
+            copyViaExecCommand(text);
+            // Запись не удалась — локальный буфер прежний: возвращаем базу
+            // опроса к фактическому значению, чтобы не отправить его зря.
+            navigator.clipboard.readText()
+              .then((t) => {{ clipPollLast = t; }})
+              .catch(() => {{}});
+          }});
       }} else {{
-        // HTTP: navigator.clipboard в insecure context просто нет
+        clipPollLast = null; // HTTP: опроса нет, база не нужна
         copyViaExecCommand(text);
       }}
     }}
@@ -602,10 +621,12 @@ def novnc_page(server_id):
       }}
     }}
 
-    function sendToRemote(text) {{
-      if (!rfb) {{ showClipToast('Нет подключения к удалённой машине'); return; }}
-      if (!text) {{ showClipToast('В буфере нет текста'); return; }}
-      if (rfb.viewOnly) {{ showClipToast('Соединение "только просмотр" — буфер отправить нельзя'); return; }}
+    // Отправка текста в буфер удалённой машины (без проброса Ctrl+V).
+    // Общая для ручной вставки по Ctrl+V и для автосинка. true — кадр ушёл.
+    function pushClipboardToRemote(text) {{
+      if (!rfb) {{ showClipToast('Нет подключения к удалённой машине'); return false; }}
+      if (!text) {{ showClipToast('В буфере нет текста'); return false; }}
+      if (rfb.viewOnly) {{ showClipToast('Соединение "только просмотр" — буфер отправить нельзя'); return false; }}
       let sent = false;
       try {{
         // Extended clipboard (UTF-8) noVNC обрабатывает сам.
@@ -629,8 +650,17 @@ def novnc_page(server_id):
         }}
         sent = true;
       }} catch (_) {{ sent = false; }}
-      if (!sent) {{ showClipToast('Не удалось отправить буфер'); return; }}
+      if (!sent) {{ showClipToast('Не удалось отправить буфер'); return false; }}
       showClipToast('Отправлено на удалённую машину');
+      return true;
+    }}
+
+    function sendToRemote(text) {{
+      // База автосинка: этот же текст не должен уйти повторно на следующем
+      // тике опроса (иначе дубль-тост каждую секунду). Ставим до отправки —
+      // тогда и эхо сервера его не спровоцирует.
+      clipPollLast = text;
+      if (!pushClipboardToRemote(text)) return;
       // Буфер удалённой машины обновлён — пробрасываем в неё ещё и нажатие
       // Ctrl+V, чтобы текст встал в активное поле сразу, тем же действием.
       // После этого работают любые способы вставки на самой удалённой машине:
@@ -658,6 +688,82 @@ def novnc_page(server_id):
       setTimeout(() => rfb.sendKey(0x76, 'KeyV', false), 80);
       setTimeout(() => rfb.sendKey(0xffe3, 'ControlLeft', false), 120);
     }}
+
+    // ---- Автосинк локального буфера (работает только на HTTPS) ----
+    // Chromium даёт navigator.clipboard.readText лишь в secure context, поэтому
+    // на HTTP-входе опрос не стартует — остаётся прежний режим Ctrl+V.
+    // Схема: раз в секунду, пока вкладка видима и АКТИВНА (в фокусе), читаем
+    // локальный буфер; текст изменился — отправляем на удалённую машину через
+    // pushClipboardToRemote БЕЗ проброса Ctrl+V: это чистая синхронизация,
+    // вставку на удалённой машине делаете сами её Ctrl+V (уже со свежим
+    // текстом). Первый успешный замер — якорь, ничего не отправляем.
+    // Один раз браузер спрашивает «Разрешить сайту читать буфер»; после
+    // отказа опрос прекращается (не спамим запросами) и возобновляется при
+    // выдаче разрешения, возврате фокуса или переподключении.
+    let clipPollTimer = null;
+    let clipPollLast = null;    // последний известный текст локального буфера
+    let clipPollBusy = false;   // защита от параллельных тиков (prompt открыт)
+    let clipPollFails = 0;      // отказы чтения подряд (для прекращения опроса)
+
+    function startClipboardPoll() {{
+      if (clipPollTimer) return;
+      if (!navigator.clipboard || !navigator.clipboard.readText) return; // HTTP/Firefox
+      clipPollLast = null;
+      clipPollFails = 0;
+      clipPollTimer = setInterval(clipPollTick, 1000);
+      clipPollTick();
+      // Следим за состоянием разрешения: «отклонено» — глушим опрос,
+      // «выдано» — включаем, если он по какой-то причине выключен.
+      if (navigator.permissions && navigator.permissions.query) {{
+        navigator.permissions.query({{ name: 'clipboard-read' }}).then((p) => {{
+          p.onchange = () => {{
+            if (p.state === 'denied') stopClipboardPoll();
+            else if (p.state === 'granted' && rfb && !clipPollTimer) startClipboardPoll();
+          }};
+          if (p.state === 'denied') stopClipboardPoll();
+        }}).catch(() => {{}});
+      }}
+    }}
+
+    function stopClipboardPoll() {{
+      if (clipPollTimer) {{ clearInterval(clipPollTimer); clipPollTimer = null; }}
+      clipPollLast = null;
+      clipPollBusy = false;
+      clipPollFails = 0;
+    }}
+
+    async function clipPollTick() {{
+      // Вне фокуса readText() отклоняется («Document is not focused») —
+      // просто пропускаем тик: изменение поймаем при возврате во вкладку.
+      if (!rfb || clipPollBusy) return;
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+      clipPollBusy = true;
+      try {{
+        const text = await navigator.clipboard.readText();
+        clipPollFails = 0;
+        if (clipPollLast === null) {{
+          clipPollLast = text; // первый замер — якорь
+        }} else if (text !== clipPollLast) {{
+          clipPollLast = text; // до отправки: эхо сервера не вызовет повтор
+          if (text) pushClipboardToRemote(text);
+        }}
+      }} catch (e) {{
+        // Нет разрешения или закрытый prompt: после двух отказов подряд
+        // выключаемся, чтобы браузер не показывал запрос в каждом тике.
+        clipPollFails += 1;
+        if (clipPollFails >= 2) stopClipboardPoll();
+      }} finally {{
+        clipPollBusy = false;
+      }}
+    }}
+
+    // Возврат фокуса во вкладку — шанс возобновить опрос (например, после
+    // отказа в разрешении или если первый запрос ушёл без жеста пользователя).
+    document.addEventListener('focus', () => {{
+      if (rfb && !clipPollTimer && navigator.clipboard && navigator.clipboard.readText) {{
+        startClipboardPoll();
+      }}
+    }});
 
     // Отправка локального буфера на удалённую машину по Ctrl+V.
     // Перехват в фазе capture, чтобы срабатывать раньше обработчиков noVNC.

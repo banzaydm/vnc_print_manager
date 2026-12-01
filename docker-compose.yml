@@ -13,6 +13,9 @@ services:
       - FLASK_DEBUG=0
       - NOVNC_PROXY_PORT=6080
       - NOVNC_TOKEN_TTL_SECONDS=600
+      # Same-origin WS-путь для HTTPS-входа (через NPM → location /websockify
+      # → :6080). На HTTP страница путь не использует и ходит на прямой порт.
+      - NOVNC_WS_PATH=/websockify
       - INIT_DB_ON_START=1
       - SEED_DEMO_DATA=0
       - START_WEBSOCKIFY=1  # run.py сам запускает websockify внутри контейнера
